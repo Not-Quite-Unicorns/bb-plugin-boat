@@ -29,6 +29,7 @@ For faster starts, make a saved snapshot (below).
 | `apiKey` | | Boat API key (secret) |
 | `snapshot` | stock image | Saved snapshot new machines start from |
 | `projectSnapshots` | empty | Boat checkout overrides by project ID, e.g. `proj_abc=web-v1, proj_xyz=api-v3` |
+| `snapshotContainers` | empty | Wait up to 180 seconds for saved containers before checkout setup, e.g. `web-v1=postgres redis, api-v2=db` |
 | `size` | snapshot's size | `small`, `default`, `large` or `xlarge` |
 | `projectSizes` | empty | Per-project size, e.g. `web-app=large, proj_abc=xlarge` (project name or id) |
 | `environment` | your default | Boat environment with the repos and secrets to attach |
@@ -48,6 +49,10 @@ project checkout provider, including its branch picker and normal setup hooks. C
 a new branch to work off a base. The snapshot contains the refs at build time.
 Fetch before relying on a newer remote commit and rebuild when dependencies change.
 Use **Boat sandbox** for a separate worktree with the usual fetch on creation.
+
+Boat restores Docker containers asynchronously. If setup creates missing containers,
+list the ones the snapshot starts in `snapshotContainers` to prevent a race.
+This checks Docker's running state. Setup still handles service readiness.
 
 Unlisted projects and machines without a thread use the shared snapshot.
 Project names only affect sizing. A renamed project keeps its snapshot, and a

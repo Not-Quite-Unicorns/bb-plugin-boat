@@ -17,6 +17,7 @@ interface Config {
   org: string;
   snapshot: string;
   size: string;
+  snapshotContainers: Map<string, string>;
   projectSnapshots: Map<string, string>;
   projectSizes: Map<string, string>;
   environment: string;
@@ -57,6 +58,12 @@ export default async function plugin(bb: BbPluginApi) {
       description: "small, default, large or xlarge. Empty uses the snapshot's size.",
       default: "",
     },
+    snapshotContainers: {
+      type: "string",
+      label: "Containers to wait for by snapshot",
+      description: "Boat checkout only. Comma-separated snapshot=containers entries, e.g. web-v1=postgres redis, api-v2=db.",
+      default: "",
+    },
     projectSnapshots: {
       type: "string",
       label: "Prepared snapshots by project ID",
@@ -88,6 +95,7 @@ export default async function plugin(bb: BbPluginApi) {
       org: s.org.trim(),
       snapshot: s.snapshot.trim(),
       size: s.size.trim(),
+      snapshotContainers: parseOverrides(s.snapshotContainers),
       projectSnapshots: parseOverrides(s.projectSnapshots),
       projectSizes: parseOverrides(s.projectSizes),
       environment: s.environment.trim(),
@@ -150,6 +158,11 @@ export default async function plugin(bb: BbPluginApi) {
           const c = await mustConfig();
           const t0 = Date.now();
           const { size, snapshot } = await launchOptions(c, key, prepared, signal);
+          const waitFor = prepared ? c.snapshotContainers.get(snapshot.toLowerCase()) : undefined;
+          const names = waitFor?.split(/\s+/) ?? [];
+          if (names.some((name) => !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name))) {
+            throw new Error("Invalid Docker container name in snapshotContainers.");
+          }
           report.step(`Creating a ${size || "default"} Boat sandbox from ${snapshot || "the stock image"}…`);
           const box = await c.boat.create(
             {
@@ -167,6 +180,16 @@ export default async function plugin(bb: BbPluginApi) {
           await checkpoint({ ...resource });
           report.log(`Boat sandbox ${box.id} created in ${Math.round((Date.now() - t0) / 1000)} s`);
           await bootstrap(c.boat, resource, report, signal);
+          if (names.length) {
+            report.step("Waiting for saved Docker containers…");
+            const command = `for name in ${names.join(" ")}; do
+  until [ "$(docker container inspect --format '{{.State.Running}}' "$name" 2>/dev/null)" = true ]; do sleep 1; done
+done`;
+            const result = await c.boat.run(box.id, command, 180, signal);
+            if (result.timedOut || result.exitCode !== 0) {
+              throw new Error(`Boat did not restore the expected containers for ${snapshot}: ${waitFor}`);
+            }
+          }
           report.log(`Ready in ${Math.round((Date.now() - t0) / 1000)} s`);
           return { status: "created", name: `Boat ${box.id}`, resource: { ...resource } };
         } catch (err) {

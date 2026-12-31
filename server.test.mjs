@@ -8,6 +8,11 @@ test("prepared checkouts follow the project ID and never change worktree images"
   const environments = new Map();
   const register = (map) => (provider) => map.set(provider.id, provider);
   const requests = [];
+  const waits = [];
+  t.mock.method(Boat.prototype, "run", async (id, command) => {
+    waits.push(command);
+    return { exitCode: 0 };
+  });
   t.mock.method(Boat.prototype, "create", async (request) => {
     requests.push([request.from, request.type]);
     return { id: "test" };
@@ -15,6 +20,7 @@ test("prepared checkouts follow the project ID and never change worktree images"
   await plugin({
     settings: { define: () => ({ get: async () => ({
       apiKey: "test", org: "", environment: "", size: "small", snapshot: "base",
+      snapshotContainers: "Prepared-A=pg redis",
       projectSnapshots: "proj_a=Prepared-A, same-name=wrong", projectSizes: "same-name=large",
     }) }) },
     sdk: {
@@ -37,5 +43,7 @@ test("prepared checkouts follow the project ID and never change worktree images"
     });
     assert.equal(result.status, "created", result.message);
   }
+  assert.equal(waits.length, 1);
+  assert.match(waits[0], /for name in pg redis;/);
   assert.deepEqual(requests, [["Prepared-A", "large"], ["base", "large"], ["base", "large"]]);
 });
