@@ -2,7 +2,8 @@
 
 Run bb threads on [Boat](https://boat.dev) sandboxes. Pick **Boat sandbox** in the New Thread
 environment picker: bb creates a sandbox, enrolls it as a machine, and gives the thread a Git
-worktree on it.
+worktree on it. Pick **Boat checkout** to run directly in the project checkout on a
+fresh VM. Both options use the same idle policy.
 
 ## Setup
 
@@ -27,12 +28,44 @@ For faster starts, make a saved snapshot (below).
 |---|---|---|
 | `apiKey` | | Boat API key (secret) |
 | `snapshot` | stock image | Saved snapshot new machines start from |
+| `projectSnapshots` | empty | Boat checkout overrides by project ID, e.g. `proj_abc=web-v1, proj_xyz=api-v3` |
+| `snapshotContainers` | empty | Wait up to 180 seconds for saved containers before checkout setup, e.g. `web-v1=postgres redis, api-v2=db` |
 | `size` | snapshot's size | `small`, `default`, `large` or `xlarge` |
 | `projectSizes` | empty | Per-project size, e.g. `web-app=large, proj_abc=xlarge` (project name or id) |
 | `environment` | your default | Boat environment with the repos and secrets to attach |
 | `org` | active wallet | Boat org id or name to bill |
 | `ttlHours` | 4 | Boat auto-stop; extended while in use |
 | `idleMinutes` | 15 | Suspend after this long idle; 0 = never |
+
+## Prepared checkouts
+
+Use `bb project list --json` to find the project ID. Build a snapshot on a clean
+machine with the repository at the exact path bb uses on that host. Install dependencies
+and prepare any local services in that folder. Save it before enrolling the machine.
+Keep the Git tree clean, remove credentials and use disposable demo data.
+
+Set **Prepared snapshots by project ID** and select **Boat checkout**. bb uses its
+project checkout provider, including its branch picker and normal setup hooks. Choose
+a new branch to work off a base. For mapped snapshots, the plugin uses a machine terminal to fetch and fast-forward
+the default branch before bb selects the thread branch. The saved checkout must
+be clean, on the origin default branch, with the same remote URL as the project.
+A mismatch, failed fetch or divergence stops provisioning.
+
+The original commit stays in `.git/boat-prepared-head`. A hook can compare setup
+inputs against it and reuse installed dependencies when they match. A hook with
+the exact line `# boat: background-services-v1` takes responsibility for waiting
+for saved containers before using them. This lets the hook start services in the
+background while the agent begins work. Keep the normal setup path for fresh clones.
+
+Use **Boat sandbox** for a separate worktree with the usual fetch on creation.
+
+Boat restores Docker containers asynchronously. If setup creates missing containers,
+list the ones the snapshot starts in `snapshotContainers` to prevent a race.
+This checks Docker's running state. Setup still handles service readiness.
+
+Unlisted projects and machines without a thread use the shared snapshot.
+Project names only affect sizing. A renamed project keeps its snapshot, and a
+different project with its old name cannot inherit it.
 
 ## Secrets
 
