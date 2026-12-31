@@ -7,6 +7,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { Boat, boatExecutor } from "./boat.ts";
 
 const PROVIDER_ID = "boat";
+const CHECKOUT_ID = "boat-checkout";
 const MINUTE = 60_000;
 /** Extend Boat's auto-stop when it is closer than this. */
 const TTL_MARGIN_MS = 30 * MINUTE;
@@ -16,6 +17,7 @@ interface Config {
   org: string;
   snapshot: string;
   size: string;
+  projectSnapshots: Map<string, string>;
   projectSizes: Map<string, string>;
   environment: string;
   ttlSeconds: number;
@@ -30,7 +32,7 @@ interface Resource {
 const message = (err: unknown) => (err instanceof Error ? err.message : String(err));
 const isMachineBusy = (err: unknown) => err instanceof Error && "code" in err && err.code === "machine_busy";
 /** "a=large, b=xlarge" -> lowercase key -> size. */
-const parseProjectSizes = (raw: string) =>
+const parseOverrides = (raw: string) =>
   new Map(
     raw
       .split(",")
@@ -53,6 +55,12 @@ export default async function plugin(bb: BbPluginApi) {
       type: "string",
       label: "Size",
       description: "small, default, large or xlarge. Empty uses the snapshot's size.",
+      default: "",
+    },
+    projectSnapshots: {
+      type: "string",
+      label: "Prepared snapshots by project ID",
+      description: "Boat checkout only. Comma-separated project IDs and snapshot names, e.g. proj_abc=web-v1. Unlisted projects use Saved snapshot.",
       default: "",
     },
     projectSizes: {
@@ -80,7 +88,8 @@ export default async function plugin(bb: BbPluginApi) {
       org: s.org.trim(),
       snapshot: s.snapshot.trim(),
       size: s.size.trim(),
-      projectSizes: parseProjectSizes(s.projectSizes),
+      projectSnapshots: parseOverrides(s.projectSnapshots),
+      projectSizes: parseOverrides(s.projectSizes),
       environment: s.environment.trim(),
       ttlSeconds: Math.round(s.ttlHours * 3600),
       idleMinutes: s.idleMinutes,
@@ -92,16 +101,23 @@ export default async function plugin(bb: BbPluginApi) {
     return c;
   }
 
-  /** Size for this machine: the thread's project override, else the default. Machine keys are thread ids. */
-  async function sizeFor(c: Config, key: string, signal: AbortSignal) {
-    if (c.projectSizes.size === 0 || !key.startsWith("thr_")) return c.size;
+  async function launchOptions(c: Config, key: string, prepared: boolean, signal: AbortSignal) {
+    const defaults = { size: c.size, snapshot: c.snapshot };
+    if (!key.startsWith("thr_") || (!c.projectSizes.size && !(prepared && c.projectSnapshots.size))) return defaults;
     try {
       const thread = await bb.sdk.threads.get({ threadId: key, signal });
-      const project = await bb.sdk.projects.get({ projectId: thread.projectId, signal });
-      return c.projectSizes.get(project.id.toLowerCase()) ?? c.projectSizes.get(project.name.toLowerCase()) ?? c.size;
+      const id = thread.projectId.toLowerCase();
+      const snapshot = prepared ? c.projectSnapshots.get(id) ?? c.snapshot : c.snapshot;
+      let size = c.projectSizes.get(id);
+      if (!size && c.projectSizes.size) {
+        const project = await bb.sdk.projects.get({ projectId: thread.projectId, signal });
+        size = c.projectSizes.get(project.name.toLowerCase());
+      }
+      return { size: size ?? c.size, snapshot };
     } catch (err) {
-      bb.log.warn(`Using the default size; could not read the project for ${key}: ${message(err)}`);
-      return c.size;
+      signal.throwIfAborted();
+      bb.log.warn(`Using Boat defaults for ${key}: ${message(err)}`);
+      return defaults;
     }
   }
 
@@ -117,94 +133,97 @@ export default async function plugin(bb: BbPluginApi) {
     return hostId;
   }
 
-  bb.experimental_machines.register({
-    id: PROVIDER_ID,
-    displayName: "Boat",
-    description: "Run threads on Boat sandboxes.",
-    icon: "./boat.svg",
-    ephemeral: true,
-    async availability() {
-      const c = await config();
-      return "error" in c ? { status: "setup-required", message: c.error } : { status: "available" };
-    },
-    async create({ key, attempt, checkpoint, report, signal }) {
-      try {
+  for (const id of [PROVIDER_ID, CHECKOUT_ID]) {
+    const prepared = id === CHECKOUT_ID;
+    bb.experimental_machines.register({
+      id,
+      displayName: prepared ? "Boat checkout" : "Boat",
+      description: "Run threads on Boat sandboxes.",
+      icon: "./boat.svg",
+      ephemeral: true,
+      async availability() {
+        const c = await config();
+        return "error" in c ? { status: "setup-required", message: c.error } : { status: "available" };
+      },
+      async create({ key, attempt, checkpoint, report, signal }) {
+        try {
+          const c = await mustConfig();
+          const t0 = Date.now();
+          const { size, snapshot } = await launchOptions(c, key, prepared, signal);
+          report.step(`Creating a ${size || "default"} Boat sandbox from ${snapshot || "the stock image"}…`);
+          const box = await c.boat.create(
+            {
+              name: boxName(key),
+              ttlSeconds: c.ttlSeconds,
+              idempotencyKey: `${key}:${attempt}`,
+              from: snapshot,
+              org: c.org,
+              type: size,
+              environment: c.environment,
+            },
+            signal,
+          );
+          const resource: Resource = { boxId: box.id, key };
+          await checkpoint({ ...resource });
+          report.log(`Boat sandbox ${box.id} created in ${Math.round((Date.now() - t0) / 1000)} s`);
+          await bootstrap(c.boat, resource, report, signal);
+          report.log(`Ready in ${Math.round((Date.now() - t0) / 1000)} s`);
+          return { status: "created", name: `Boat ${box.id}`, resource: { ...resource } };
+        } catch (err) {
+          signal.throwIfAborted();
+          return { status: "failed", message: message(err) };
+        }
+      },
+      async reconcileCleanup({ key, signal }) {
+        try {
+          const { boat } = await mustConfig();
+          for (const box of await boat.findByName(boxName(key), signal)) await boat.delete(box.id, signal);
+          return { status: "removed" };
+        } catch (err) {
+          signal.throwIfAborted();
+          return { status: "failed", message: message(err) };
+        }
+      },
+      async suspend({ resource, report, signal }) {
+        const r = resource as unknown as Resource;
+        const { boat } = await mustConfig();
+        report.step("Stopping the Boat sandbox…");
+        await boat.stop(r.boxId, signal);
+        await boat.waitFor(r.boxId, ["archived", "stopped"], signal);
+        return { resource };
+      },
+      async resume({ resource, report, signal }) {
+        const r = resource as unknown as Resource;
         const c = await mustConfig();
-        const t0 = Date.now();
-        const size = await sizeFor(c, key, signal);
-        report.step(`Creating a ${size || "default"} Boat sandbox from ${c.snapshot || "the stock image"}…`);
-        const box = await c.boat.create(
-          {
-            name: boxName(key),
-            ttlSeconds: c.ttlSeconds,
-            idempotencyKey: `${key}:${attempt}`,
-            from: c.snapshot,
-            org: c.org,
-            type: size,
-            environment: c.environment,
-          },
-          signal,
-        );
-        const resource: Resource = { boxId: box.id, key };
-        await checkpoint({ ...resource });
-        report.log(`Boat sandbox ${box.id} created in ${Math.round((Date.now() - t0) / 1000)} s`);
-        await bootstrap(c.boat, resource, report, signal);
-        report.log(`Ready in ${Math.round((Date.now() - t0) / 1000)} s`);
-        return { status: "created", name: `Boat ${box.id}`, resource: { ...resource } };
-      } catch (err) {
-        signal.throwIfAborted();
-        return { status: "failed", message: message(err) };
-      }
-    },
-    async reconcileCleanup({ key, signal }) {
-      try {
-        const { boat } = await mustConfig();
-        for (const box of await boat.findByName(boxName(key), signal)) await boat.delete(box.id, signal);
-        return { status: "removed" };
-      } catch (err) {
-        signal.throwIfAborted();
-        return { status: "failed", message: message(err) };
-      }
-    },
-    async suspend({ resource, report, signal }) {
-      const r = resource as unknown as Resource;
-      const { boat } = await mustConfig();
-      report.step("Stopping the Boat sandbox…");
-      await boat.stop(r.boxId, signal);
-      await boat.waitFor(r.boxId, ["archived", "stopped"], signal);
-      return { resource };
-    },
-    async resume({ resource, report, signal }) {
-      const r = resource as unknown as Resource;
-      const c = await mustConfig();
-      report.step("Resuming the Boat sandbox…");
-      const box = await c.boat.get(r.boxId, signal);
-      if (box === null) throw new Error(`Boat sandbox ${r.boxId} no longer exists`);
-      if (!["ready", "idle", "running"].includes(box.state)) await c.boat.resume(r.boxId, c.ttlSeconds, signal);
-      await bootstrap(c.boat, r, report, signal);
-      return { resource };
-    },
-    async remove({ hostId, resource, signal }) {
-      try {
-        const { boat } = await mustConfig();
-        await boat.delete((resource as unknown as Resource).boxId, signal);
-        await bb.storage.kv.delete(idleKey(hostId));
-        return { status: "removed" };
-      } catch (err) {
-        signal.throwIfAborted();
-        return { status: "failed", message: message(err) };
-      }
-    },
-  });
+        report.step("Resuming the Boat sandbox…");
+        const box = await c.boat.get(r.boxId, signal);
+        if (box === null) throw new Error(`Boat sandbox ${r.boxId} no longer exists`);
+        if (!["ready", "idle", "running"].includes(box.state)) await c.boat.resume(r.boxId, c.ttlSeconds, signal);
+        await bootstrap(c.boat, r, report, signal);
+        return { resource };
+      },
+      async remove({ hostId, resource, signal }) {
+        try {
+          const { boat } = await mustConfig();
+          await boat.delete((resource as unknown as Resource).boxId, signal);
+          await bb.storage.kv.delete(idleKey(hostId));
+          return { status: "removed" };
+        } catch (err) {
+          signal.throwIfAborted();
+          return { status: "failed", message: message(err) };
+        }
+      },
+    });
 
-  bb.experimental_environments.register({
-    id: "boat",
-    displayName: "Boat sandbox",
-    description: "A new Boat sandbox for this thread, with its own Git worktree.",
-    icon: "./boat.svg",
-    machineProviderId: PROVIDER_ID,
-    environmentProviderId: "git-worktree",
-  });
+    bb.experimental_environments.register({
+      id,
+      displayName: prepared ? "Boat checkout" : "Boat sandbox",
+      description: prepared ? "Use the project checkout in a new Boat sandbox." : "A new Boat sandbox for this thread, with its own Git worktree.",
+      icon: "./boat.svg",
+      machineProviderId: id,
+      environmentProviderId: prepared ? "project-checkout" : "git-worktree",
+    });
+  }
 
   // Idle tracking: thread activity and terminal input keep a machine awake.
   bb.events.on("experimental_thread.events", async ({ thread }) => {
@@ -219,7 +238,7 @@ export default async function plugin(bb: BbPluginApi) {
     if ("error" in c) return;
     const now = Date.now();
     for (const host of await bb.sdk.hosts.list()) {
-      if (host.machineProviderId !== PROVIDER_ID || host.lifecycle.phase !== "active") continue;
+      if ((host.machineProviderId !== PROVIDER_ID && host.machineProviderId !== CHECKOUT_ID) || host.lifecycle.phase !== "active") continue;
       try {
         const busy =
           (await bb.sdk.threads.count({ hostId: host.id, status: "starting" })).total +

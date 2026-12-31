@@ -2,7 +2,8 @@
 
 Run bb threads on [Boat](https://boat.dev) sandboxes. Pick **Boat sandbox** in the New Thread
 environment picker: bb creates a sandbox, enrolls it as a machine, and gives the thread a Git
-worktree on it.
+worktree on it. Pick **Boat checkout** to run directly in the project checkout on a
+fresh VM. Both options use the same idle policy.
 
 ## Setup
 
@@ -27,12 +28,30 @@ For faster starts, make a saved snapshot (below).
 |---|---|---|
 | `apiKey` | | Boat API key (secret) |
 | `snapshot` | stock image | Saved snapshot new machines start from |
+| `projectSnapshots` | empty | Boat checkout overrides by project ID, e.g. `proj_abc=web-v1, proj_xyz=api-v3` |
 | `size` | snapshot's size | `small`, `default`, `large` or `xlarge` |
 | `projectSizes` | empty | Per-project size, e.g. `web-app=large, proj_abc=xlarge` (project name or id) |
 | `environment` | your default | Boat environment with the repos and secrets to attach |
 | `org` | active wallet | Boat org id or name to bill |
 | `ttlHours` | 4 | Boat auto-stop; extended while in use |
 | `idleMinutes` | 15 | Suspend after this long idle; 0 = never |
+
+## Prepared checkouts
+
+Use `bb project list --json` to find the project ID. Build a snapshot on a clean
+machine with the repository at the exact path bb uses on that host. Install dependencies
+and prepare any local services in that folder. Save it before enrolling the machine.
+Keep the Git tree clean, remove credentials and use disposable demo data.
+
+Set **Prepared snapshots by project ID** and select **Boat checkout**. bb uses its
+project checkout provider, including its branch picker and normal setup hooks. Choose
+a new branch to work off a base. The snapshot contains the refs at build time.
+Fetch before relying on a newer remote commit and rebuild when dependencies change.
+Use **Boat sandbox** for a separate worktree with the usual fetch on creation.
+
+Unlisted projects and machines without a thread use the shared snapshot.
+Project names only affect sizing. A renamed project keeps its snapshot, and a
+different project with its old name cannot inherit it.
 
 ## Secrets
 

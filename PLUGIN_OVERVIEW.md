@@ -3,6 +3,7 @@ Each thread gets its own Boat VM, so agents can run builds, Docker and long jobs
 ## What you get
 
 - A **Boat sandbox** option in the New Thread environment picker. The thread runs on a fresh Boat sandbox with its own Git worktree.
+- **Boat checkout** starts a fresh VM and uses the existing checkout. Map project IDs to prepared snapshots to reuse installed dependencies.
 - Idle machines stop on their own after a set time, and active ones get their Boat auto-stop pushed out.
 - Stopped machines resume with their disk intact, and are deleted when you remove them in bb.
 
