@@ -46,8 +46,17 @@ Keep the Git tree clean, remove credentials and use disposable demo data.
 
 Set **Prepared snapshots by project ID** and select **Boat checkout**. bb uses its
 project checkout provider, including its branch picker and normal setup hooks. Choose
-a new branch to work off a base. The snapshot contains the refs at build time.
-Fetch before relying on a newer remote commit and rebuild when dependencies change.
+a new branch to work off a base. For mapped snapshots, the plugin uses a machine terminal to fetch and fast-forward
+the default branch before bb selects the thread branch. The saved checkout must
+be clean, on the origin default branch, with the same remote URL as the project.
+A mismatch, failed fetch or divergence stops provisioning.
+
+The original commit stays in `.git/boat-prepared-head`. A hook can compare setup
+inputs against it and reuse installed dependencies when they match. A hook with
+the exact line `# boat: background-services-v1` takes responsibility for waiting
+for saved containers before using them. This lets the hook start services in the
+background while the agent begins work. Keep the normal setup path for fresh clones.
+
 Use **Boat sandbox** for a separate worktree with the usual fetch on creation.
 
 Boat restores Docker containers asynchronously. If setup creates missing containers,

@@ -4,6 +4,7 @@
 // prepare (tools, logins, bb-app pre-installed, repos pre-cloned). bb's own bootstrap
 // then enrolls it. Put the slow work in the snapshot and create is: make sandbox, bootstrap.
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { refreshCheckout } from "./checkout.ts";
 import { Boat, boatExecutor } from "./boat.ts";
 
 const PROVIDER_ID = "boat";
@@ -110,18 +111,18 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function launchOptions(c: Config, key: string, prepared: boolean, signal: AbortSignal) {
-    const defaults = { size: c.size, snapshot: c.snapshot };
+    const defaults = { size: c.size, snapshot: c.snapshot, projectId: undefined };
     if (!key.startsWith("thr_") || (!c.projectSizes.size && !(prepared && c.projectSnapshots.size))) return defaults;
     try {
       const thread = await bb.sdk.threads.get({ threadId: key, signal });
       const id = thread.projectId.toLowerCase();
-      const snapshot = prepared ? c.projectSnapshots.get(id) ?? c.snapshot : c.snapshot;
+      const mapped = prepared ? c.projectSnapshots.get(id) : undefined;
       let size = c.projectSizes.get(id);
       if (!size && c.projectSizes.size) {
         const project = await bb.sdk.projects.get({ projectId: thread.projectId, signal });
         size = c.projectSizes.get(project.name.toLowerCase());
       }
-      return { size: size ?? c.size, snapshot };
+      return { size: size ?? c.size, snapshot: mapped ?? c.snapshot, projectId: mapped ? thread.projectId : undefined };
     } catch (err) {
       signal.throwIfAborted();
       bb.log.warn(`Using Boat defaults for ${key}: ${message(err)}`);
@@ -157,7 +158,7 @@ export default async function plugin(bb: BbPluginApi) {
         try {
           const c = await mustConfig();
           const t0 = Date.now();
-          const { size, snapshot } = await launchOptions(c, key, prepared, signal);
+          const { size, snapshot, projectId } = await launchOptions(c, key, prepared, signal);
           const waitFor = prepared ? c.snapshotContainers.get(snapshot.toLowerCase()) : undefined;
           const names = waitFor?.split(/\s+/) ?? [];
           if (names.some((name) => !/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name))) {
@@ -179,8 +180,13 @@ export default async function plugin(bb: BbPluginApi) {
           const resource: Resource = { boxId: box.id, key };
           await checkpoint({ ...resource });
           report.log(`Boat sandbox ${box.id} created in ${Math.round((Date.now() - t0) / 1000)} s`);
-          await bootstrap(c.boat, resource, report, signal);
-          if (names.length) {
+          const hostId = await bootstrap(c.boat, resource, report, signal);
+          let backgroundServices = false;
+          if (projectId) {
+            report.step("Updating prepared checkout…");
+            ({ backgroundServices } = await refreshCheckout(bb, hostId, projectId, signal));
+          }
+          if (names.length && !backgroundServices) {
             report.step("Waiting for saved Docker containers…");
             const command = `for name in ${names.join(" ")}; do
   until [ "$(docker container inspect --format '{{.State.Running}}' "$name" 2>/dev/null)" = true ]; do sleep 1; done
